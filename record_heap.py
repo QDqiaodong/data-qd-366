@@ -32,6 +32,7 @@ included, back.
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import json
 import re
 import sqlite3
 import struct
@@ -57,6 +58,17 @@ MAX_HOLD_RECORDS = 4096
 MAX_HOLD_NAMES = 8
 MAX_HOLD_NAME_LEN = 32
 HOLD_NAME_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+
+# Pair handover exchange (``Heap.prepare_exchange`` / ``cancel_exchange`` /
+# ``commit_exchange``) limits and the fixed attached-schema alias used when one
+# connection spans both heaps of a pair.
+EXCHANGE_ID_RE = re.compile(r'[A-Za-z0-9_-]{1,32}\Z')
+EXCHANGE_SCHEMA = 'exch_right'
+EXCHANGE_SEND = 'send'
+EXCHANGE_RECEIVE = 'receive'
+EXCHANGE_PENDING = 'pending'
+EXCHANGE_COMMITTED = 'committed'
+EXCHANGE_CANCELLED = 'cancelled'
 
 
 class HeapError(ValueError):
@@ -519,6 +531,175 @@ class Batch(View):
         return new_id
 
 
+# -- pair handover exchange ----------------------------------------------
+#
+# An exchange is registered in tables living in the *left* heap (the side that
+# initiates every exchange).  Confirmation runs on one connection opened on the
+# left database with the right database ATTACHed under ``EXCHANGE_SCHEMA``; the
+# registry transition to ``committed`` (with the durable new handles) and both
+# heaps' page rewrites therefore commit in a single SQLite transaction.  The
+# ``ready`` notification is delivered before that transaction starts and the
+# ``committed`` notification only after it has returned durably.
+
+def exchange_pair_key(left_path, right_path):
+    """Stable identity of a ``(left, right)`` heap pair across processes."""
+    return json.dumps([str(Path(left_path).absolute()),
+                       str(Path(right_path).absolute())], separators=(',', ':'))
+
+
+def parse_exchange_handles(value, what):
+    """Validate an ordered 1-3 list of distinct live-candidate RecordIDs.
+
+    Structural mistakes are ``HeapError``; a structurally valid handle that is
+    not live in its home heap is reported as ``StaleRecord`` by the caller.
+    """
+    try:
+        items = list(value)
+    except TypeError:
+        raise HeapError('%s must be a sequence of 1 to 3 RecordID handles' % what)
+    if not 1 <= len(items) <= 3:
+        raise HeapError('%s must list between 1 and 3 records' % what)
+    parsed = []
+    seen = set()
+    for record in items:
+        if (not isinstance(record, RecordID) or type(record.page) is not int
+                or type(record.slot) is not int or type(record.generation) is not int
+                or not 1 <= record.page <= 65536 or record.slot < 0):
+            raise HeapError('%s must contain valid RecordID handles' % what)
+        if record in seen:
+            raise HeapError('%s contains a duplicate RecordID' % what)
+        seen.add(record)
+        parsed.append(record)
+    return parsed
+
+
+def ensure_exchange_tables(conn):
+    conn.execute('''CREATE TABLE IF NOT EXISTS exchange_reg (
+        pair_key TEXT NOT NULL,
+        exchange_id TEXT NOT NULL,
+        left_path TEXT NOT NULL,
+        right_path TEXT NOT NULL,
+        status TEXT NOT NULL,
+        sent_result TEXT,
+        recv_result TEXT,
+        PRIMARY KEY (pair_key, exchange_id))''')
+    conn.execute('''CREATE TABLE IF NOT EXISTS exchange_item (
+        pair_key TEXT NOT NULL,
+        exchange_id TEXT NOT NULL,
+        side TEXT NOT NULL,
+        ord INTEGER NOT NULL,
+        page INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        generation INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (pair_key, exchange_id, side, ord))''')
+
+
+def decode_model_schema(conn, schema, raw, page):
+    """Decode one page of an attached (or ``main``) schema into mutable slots."""
+    model = []
+    for index, (generation, value) in enumerate(decode_page(raw)):
+        if value is None:
+            model.append([generation, None])
+        elif value is EXTERNAL:
+            blob = conn.execute(
+                'SELECT data FROM %s.slot_blob WHERE page=? AND slot=?' % schema,
+                (page, index)).fetchone()
+            if blob is None:
+                raise HeapError('external record extent is missing')
+            model.append([generation, bytes(blob[0])])
+        else:
+            model.append([generation, value])
+    return model
+
+
+def load_model_schema(conn, schema):
+    """Load every page of one schema as ``{page: [[generation, bytes|None]]}``."""
+    pages = {}
+    rows = conn.execute('SELECT id, body FROM %s.page ORDER BY id' % schema).fetchall()
+    for page, raw in rows:
+        pages[page] = decode_model_schema(conn, schema, raw, page)
+    return pages
+
+
+def commit_model_schema(conn, schema, pages):
+    """Encode and write a full model into one schema, reconciling blobs."""
+    conn.execute('''CREATE TABLE IF NOT EXISTS %s.slot_blob (
+        page INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        generation INTEGER NOT NULL,
+        data BLOB NOT NULL,
+        PRIMARY KEY (page, slot))''' % schema)
+    for page, model in pages.items():
+        slot_tuples = []
+        cursor = HEADER.size + len(model) * ENTRY.size
+        for generation, data in model:
+            if data is None:
+                slot_tuples.append((generation, None))
+            elif cursor + len(data) <= PAGE_SIZE:
+                slot_tuples.append((generation, data))
+                cursor += len(data)
+            else:
+                slot_tuples.append((generation, EXTERNAL))
+        encoded = encode_page(slot_tuples)
+        conn.execute('UPDATE %s.page SET body=? WHERE id=?' % schema, (encoded, page))
+        for index, (generation, value) in enumerate(slot_tuples):
+            if value is EXTERNAL:
+                conn.execute('''INSERT INTO %s.slot_blob(page, slot, generation, data)
+                    VALUES (?, ?, ?, ?) ON CONFLICT(page, slot) DO UPDATE SET
+                    generation=excluded.generation, data=excluded.data''' % schema,
+                    (page, index, generation, model[index][1]))
+            else:
+                conn.execute(
+                    'DELETE FROM %s.slot_blob WHERE page=? AND slot=?' % schema,
+                    (page, index))
+
+
+def exchange_hold_check(conn, schema, pre_pages):
+    """Apply the persistent-hold harvest and quota rule to one exchange side.
+
+    Mirrors ``Batch._prepare_hold_commit`` but for a schema qualified inside
+    the shared exchange transaction.  Raises ``HoldFull`` (rolling the whole
+    exchange back) when the final retained-history charge exceeds the quota.
+    """
+    enabled = conn.execute(
+        "SELECT 1 FROM %s.sqlite_master WHERE type='table' AND name='hold_config'" % schema
+    ).fetchone()
+    if enabled is None:
+        return
+    for page, snapshot in pre_pages.items():
+        row = conn.execute('SELECT body FROM %s.page WHERE id=?' % schema, (page,)).fetchone()
+        current = decode_model_schema(conn, schema, row[0], page) if row is not None else []
+        for index, (generation, data) in enumerate(snapshot):
+            if data is None:
+                continue
+            now = current[index] if index < len(current) else None
+            if now is not None and now[0] == generation and now[1] == data:
+                continue
+            held = conn.execute(
+                '''SELECT 1 FROM %s.hold_slot
+                   WHERE page=? AND slot=? AND generation=? AND data IS NULL''' % schema,
+                (page, index, generation)).fetchone()
+            if held is not None:
+                conn.execute(
+                    '''UPDATE %s.hold_slot SET data=?
+                       WHERE page=? AND slot=? AND generation=? AND data IS NULL''' % schema,
+                    (data, page, index, generation))
+    limit, = conn.execute('SELECT byte_limit FROM %s.hold_config' % schema).fetchone()
+    charged, = conn.execute(
+        'SELECT coalesce(sum(length(data)), 0) FROM %s.hold_slot WHERE data IS NOT NULL' % schema
+    ).fetchone()
+    if charged > limit:
+        raise HoldFull('exchange would exceed the persistent hold byte quota')
+
+
+def decode_result_ids(text):
+    if not text:
+        return []
+    return [RecordID(page, slot, generation)
+            for page, slot, generation in json.loads(text)]
+
+
 class Heap:
     def __init__(self, path):
         self.path = Path(path).absolute()
@@ -722,3 +903,482 @@ class Heap:
             # Rows no longer referenced by any name disappear entirely.
             conn.execute('DELETE FROM hold_slot WHERE mask = 0')
             return True
+
+    # -- pair handover exchange -------------------------------------------
+
+    @staticmethod
+    def _validate_exchange_id(exchange_id):
+        if type(exchange_id) is not str or not EXCHANGE_ID_RE.fullmatch(exchange_id):
+            raise HeapError(
+                'exchange_id must be 1-32 ASCII letters, digits, underscore or hyphen')
+
+    def _exchange_other(self, right):
+        return right if isinstance(right, Heap) else Heap(right)
+
+    @staticmethod
+    def _exchange_coords(conn, pair_key, exchange_id, side):
+        rows = conn.execute(
+            '''SELECT page, slot, generation FROM exchange_item
+               WHERE pair_key=? AND exchange_id=? AND side=? ORDER BY ord''',
+            (pair_key, exchange_id, side)).fetchall()
+        return [tuple(row) for row in rows]
+
+    @staticmethod
+    def _require_live_exchange_record(model, record):
+        data = Batch._live_value(model, record)
+        if data is None:
+            raise StaleRecord('exchange handle is stale or no longer live')
+        return data
+
+    def _write_exchange_registration(self, conn, other, pair_key, exchange_id,
+                                     send_ids, receive_ids, revive):
+        """Snapshot the listed incarnations and persist the registration rows.
+
+        Runs inside the caller's open write transaction on ``self`` (left).
+        Liveness is checked against the current committed state of each home
+        heap; confirmation re-checks the same snapshots before moving bytes.
+        """
+        left_model = Batch(conn)._load_model()
+        send_data = [self._require_live_exchange_record(left_model, record)
+                     for record in send_ids]
+        right_conn = other.connect()
+        try:
+            right_conn.execute('BEGIN')
+            right_model = Batch(right_conn)._load_model()
+        finally:
+            right_conn.close()
+        receive_data = [self._require_live_exchange_record(right_model, record)
+                         for record in receive_ids]
+        if revive:
+            conn.execute(
+                'DELETE FROM exchange_item WHERE pair_key=? AND exchange_id=?',
+                (pair_key, exchange_id))
+            conn.execute(
+                '''UPDATE exchange_reg
+                   SET left_path=?, right_path=?, status=?, sent_result=NULL,
+                       recv_result=NULL
+                   WHERE pair_key=? AND exchange_id=?''',
+                (str(self.path), str(other.path), EXCHANGE_PENDING,
+                 pair_key, exchange_id))
+        else:
+            conn.execute(
+                '''INSERT INTO exchange_reg
+                   (pair_key, exchange_id, left_path, right_path, status,
+                    sent_result, recv_result)
+                   VALUES (?, ?, ?, ?, ?, NULL, NULL)''',
+                (pair_key, exchange_id, str(self.path), str(other.path),
+                 EXCHANGE_PENDING))
+        for ordinal, (record, data) in enumerate(zip(send_ids, send_data)):
+            conn.execute(
+                '''INSERT INTO exchange_item
+                   (pair_key, exchange_id, side, ord, page, slot, generation, data)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (pair_key, exchange_id, EXCHANGE_SEND, ordinal,
+                 record.page, record.slot, record.generation, data))
+        for ordinal, (record, data) in enumerate(zip(receive_ids, receive_data)):
+            conn.execute(
+                '''INSERT INTO exchange_item
+                   (pair_key, exchange_id, side, ord, page, slot, generation, data)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                (pair_key, exchange_id, EXCHANGE_RECEIVE, ordinal,
+                 record.page, record.slot, record.generation, data))
+
+    def prepare_exchange(self, right, exchange_id, send, receive):
+        """Register one ordered two-list handover between this heap and ``right``.
+
+        Returns ``None``.  Identical resubmission of an existing id with the
+        same ordered lists is an idempotent no-op (also after completion); a
+        cancelled id with the same lists is registered anew.  Changed lists,
+        bad arguments or a second pending exchange for the pair raise
+        ``HeapError``; a dead handle at first registration raises
+        ``StaleRecord``.
+        """
+        self._validate_exchange_id(exchange_id)
+        other = self._exchange_other(right)
+        send_ids = parse_exchange_handles(send, 'send')
+        receive_ids = parse_exchange_handles(receive, 'receive')
+        pair_key = exchange_pair_key(self.path, other.path)
+        wanted_send = [(record.page, record.slot, record.generation)
+                       for record in send_ids]
+        wanted_receive = [(record.page, record.slot, record.generation)
+                          for record in receive_ids]
+        conn = self.connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            ensure_exchange_tables(conn)
+            reg = conn.execute(
+                'SELECT status FROM exchange_reg WHERE pair_key=? AND exchange_id=?',
+                (pair_key, exchange_id)).fetchone()
+            if reg is not None:
+                have_send = self._exchange_coords(
+                    conn, pair_key, exchange_id, EXCHANGE_SEND)
+                have_receive = self._exchange_coords(
+                    conn, pair_key, exchange_id, EXCHANGE_RECEIVE)
+                if have_send != wanted_send or have_receive != wanted_receive:
+                    raise HeapError(
+                        'exchange_id %r is already registered with different lists'
+                        % exchange_id)
+                if reg[0] == EXCHANGE_CANCELLED:
+                    # An explicit cancellation frees the id: the identical
+                    # lists constitute a fresh registration.
+                    pending = conn.execute(
+                        '''SELECT exchange_id FROM exchange_reg
+                           WHERE pair_key=? AND status=? AND exchange_id<>?
+                           LIMIT 1''',
+                        (pair_key, EXCHANGE_PENDING, exchange_id)).fetchone()
+                    if pending is not None:
+                        raise HeapError(
+                            'another exchange is already pending for this pair')
+                    self._write_exchange_registration(
+                        conn, other, pair_key, exchange_id,
+                        send_ids, receive_ids, revive=True)
+                # Pending or committed with identical lists: original result
+                # (None) is returned on resend.
+                conn.commit()
+                return None
+            pending = conn.execute(
+                '''SELECT exchange_id FROM exchange_reg
+                   WHERE pair_key=? AND status=? LIMIT 1''',
+                (pair_key, EXCHANGE_PENDING)).fetchone()
+            if pending is not None:
+                raise HeapError('another exchange is already pending for this pair')
+            self._write_exchange_registration(
+                conn, other, pair_key, exchange_id,
+                send_ids, receive_ids, revive=False)
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return None
+
+    def cancel_exchange(self, right, exchange_id):
+        """Cancel a not-yet-confirmed exchange; report whether it was cancelled."""
+        self._validate_exchange_id(exchange_id)
+        other = self._exchange_other(right)
+        pair_key = exchange_pair_key(self.path, other.path)
+        conn = self.connect()
+        try:
+            conn.execute('BEGIN IMMEDIATE')
+            ensure_exchange_tables(conn)
+            row = conn.execute(
+                'SELECT status FROM exchange_reg WHERE pair_key=? AND exchange_id=?',
+                (pair_key, exchange_id)).fetchone()
+            if row is None or row[0] != EXCHANGE_PENDING:
+                conn.rollback()
+                return False
+            conn.execute(
+                '''UPDATE exchange_reg SET status=?
+                   WHERE pair_key=? AND exchange_id=? AND status=?''',
+                (EXCHANGE_CANCELLED, pair_key, exchange_id, EXCHANGE_PENDING))
+            conn.commit()
+            return True
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def commit_exchange(self, right, exchange_id, notify=None):
+        """Execute a registered handover atomically across both heaps.
+
+        Returns ``(sent, received)``: the new handles of the ``send`` receipts
+        in ``right`` and of the ``receive`` receipts in ``left``, each in list
+        order.  A completed exchange replays its stored handles.  ``notify``
+        receives ``'ready'`` before the permission barrier and ``'committed'``
+        only after both heaps and the result record are durable.
+        """
+        self._validate_exchange_id(exchange_id)
+        other = self._exchange_other(right)
+        if notify is not None and not callable(notify):
+            raise HeapError('notify must be callable or None')
+        pair_key = exchange_pair_key(self.path, other.path)
+
+        # Fast path / idempotent query: a finished handover is answered from
+        # the persisted result without re-running the barrier or the move.
+        reader = self.connect()
+        try:
+            row = reader.execute(
+                '''SELECT status, sent_result, recv_result FROM exchange_reg
+                   WHERE pair_key=? AND exchange_id=?''',
+                (pair_key, exchange_id)).fetchone()
+        finally:
+            reader.close()
+        if row is None:
+            raise HeapError('unknown exchange_id %r' % exchange_id)
+        status, sent_text, received_text = row
+        if status == EXCHANGE_COMMITTED:
+            return self._replay_committed_exchange(
+                other, pair_key, exchange_id,
+                decode_result_ids(sent_text), decode_result_ids(received_text))
+        if status == EXCHANGE_CANCELLED:
+            raise HeapError('exchange %r has been cancelled' % exchange_id)
+
+        # Permission barrier precedes every write of this attempt; a raising
+        # callback (or a killed process here) leaves the pending registration
+        # and the original receipts exactly as they were.
+        if notify is not None:
+            notify('ready')
+
+        conn = self.connect()
+        sent = []
+        received = []
+        try:
+            conn.execute('ATTACH DATABASE ? AS %s' % EXCHANGE_SCHEMA,
+                         (str(other.path),))
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute(
+                '''SELECT status, sent_result, recv_result FROM main.exchange_reg
+                   WHERE pair_key=? AND exchange_id=?''',
+                (pair_key, exchange_id)).fetchone()
+            if row is None:
+                conn.rollback()
+                raise HeapError('unknown exchange_id %r' % exchange_id)
+            if row[0] == EXCHANGE_COMMITTED:
+                conn.rollback()
+                return decode_result_ids(row[1]), decode_result_ids(row[2])
+            if row[0] == EXCHANGE_CANCELLED:
+                conn.rollback()
+                raise HeapError('exchange %r has been cancelled' % exchange_id)
+
+            send_rows = conn.execute(
+                '''SELECT page, slot, generation, data FROM main.exchange_item
+                   WHERE pair_key=? AND exchange_id=? AND side=? ORDER BY ord''',
+                (pair_key, exchange_id, EXCHANGE_SEND)).fetchall()
+            receive_rows = conn.execute(
+                '''SELECT page, slot, generation, data FROM main.exchange_item
+                   WHERE pair_key=? AND exchange_id=? AND side=? ORDER BY ord''',
+                (pair_key, exchange_id, EXCHANGE_RECEIVE)).fetchall()
+
+            pre_left = load_model_schema(conn, 'main')
+            pre_right = load_model_schema(conn, EXCHANGE_SCHEMA)
+
+            # Generation-and-bytes verification of every registered incarnation
+            # precedes all capacity decisions (StaleRecord wins over PageFull).
+            send_specs = []
+            for page, slot, generation, data in send_rows:
+                record = RecordID(page, slot, generation)
+                current = Batch._live_value(pre_left, record)
+                snapshot = bytes(data)
+                if current is None or current != snapshot:
+                    raise StaleRecord(
+                        'a send receipt changed since the exchange was registered')
+                send_specs.append((record, snapshot))
+            receive_specs = []
+            for page, slot, generation, data in receive_rows:
+                record = RecordID(page, slot, generation)
+                current = Batch._live_value(pre_right, record)
+                snapshot = bytes(data)
+                if current is None or current != snapshot:
+                    raise StaleRecord(
+                        'a receive receipt changed since the exchange was registered')
+                receive_specs.append((record, snapshot))
+
+            max_left = conn.execute(
+                'SELECT max_pages FROM main.geometry').fetchone()[0]
+            max_right = conn.execute(
+                'SELECT max_pages FROM %s.geometry' % EXCHANGE_SCHEMA).fetchone()[0]
+            allocator = Batch(conn)
+
+            # Left side: remove its outgoing send receipts first, then admit
+            # the right's receive receipts by the ordinary first-fit rule.
+            plan_left = {
+                page: [[generation, data] for generation, data in model]
+                for page, model in pre_left.items()}
+            for record, _ in send_specs:
+                generation = plan_left[record.page][record.slot][0]
+                plan_left[record.page][record.slot] = [generation, None]
+            for _, data in receive_specs:
+                received.append(allocator._allocate_in_model(
+                    plan_left, data, max_left))
+            left_sizes = [len(data) for model in plan_left.values()
+                          for _, data in model if data is not None]
+            if not capacity_feasible(left_sizes, max_left):
+                raise PageFull(
+                    'left heap cannot admit the exchanged receipts after removing its own')
+
+            # Right side is planned symmetrically against its post-removal state.
+            plan_right = {
+                page: [[generation, data] for generation, data in model]
+                for page, model in pre_right.items()}
+            for record, _ in receive_specs:
+                generation = plan_right[record.page][record.slot][0]
+                plan_right[record.page][record.slot] = [generation, None]
+            for _, data in send_specs:
+                sent.append(allocator._allocate_in_model(
+                    plan_right, data, max_right))
+            right_sizes = [len(data) for model in plan_right.values()
+                           for _, data in model if data is not None]
+            if not capacity_feasible(right_sizes, max_right):
+                raise PageFull(
+                    'right heap cannot admit the exchanged receipts after removing its own')
+
+            # Plans are valid on both sides: rewrite both heaps and enforce
+            # retention quotas inside the same transaction.
+            commit_model_schema(conn, 'main', plan_left)
+            commit_model_schema(conn, EXCHANGE_SCHEMA, plan_right)
+            exchange_hold_check(conn, 'main', pre_left)
+            exchange_hold_check(conn, EXCHANGE_SCHEMA, pre_right)
+
+            conn.execute(
+                '''UPDATE main.exchange_reg
+                   SET status=?, sent_result=?, recv_result=?
+                   WHERE pair_key=? AND exchange_id=? AND status=?''',
+                (EXCHANGE_COMMITTED,
+                 json.dumps([[record.page, record.slot, record.generation]
+                             for record in sent]),
+                 json.dumps([[record.page, record.slot, record.generation]
+                             for record in received]),
+                 pair_key, exchange_id, EXCHANGE_PENDING))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+        # Both heaps and the result mapping are durable before this signal.
+        if notify is not None:
+            notify('committed')
+        return list(sent), list(received)
+
+    def _replay_committed_exchange(self, other, pair_key, exchange_id,
+                                    sent_ids, received_ids):
+        """Idempotent answer for a committed exchange.
+
+        When every persisted result handle is still a live incarnation in its
+        home heap this is a pure query returning the stored group (later
+        replacements keep the generation, so ordinary post-exchange writes do
+        not divert the replay).  If a process died inside the cross-database
+        commit one side may be unapplied while the registry already records
+        the decision; ``_recover_committed_exchange`` converges that side.
+        """
+        left_conn = self.connect()
+        try:
+            left_model = Batch(left_conn)._load_model()
+        finally:
+            left_conn.close()
+        right_conn = other.connect()
+        try:
+            right_model = Batch(right_conn)._load_model()
+        finally:
+            right_conn.close()
+        left_live = all(Batch._live_value(left_model, record) is not None
+                        for record in received_ids)
+        right_live = all(Batch._live_value(right_model, record) is not None
+                         for record in sent_ids)
+        if left_live and right_live:
+            return list(sent_ids), list(received_ids)
+        return self._recover_committed_exchange(
+            other, pair_key, exchange_id, sent_ids, received_ids,
+            left_live, right_live)
+
+    def _recover_committed_exchange(self, other, pair_key, exchange_id,
+                                    sent_ids, received_ids,
+                                    left_live, right_live):
+        """Finish a committed exchange whose two heap commits did not both land.
+
+        Each schema is committed independently by SQLite in WAL mode, so a
+        SIGKILL inside the multi-database commit can leave one side applied
+        (together with the registry transition in ``main``) and the other at
+        its pre-exchange state.  The registered snapshots and the persisted
+        result coordinates make the missing side's application deterministic,
+        so recovery reproduces exactly the stored handles.
+        """
+        conn = self.connect()
+        try:
+            conn.execute('ATTACH DATABASE ? AS %s' % EXCHANGE_SCHEMA,
+                         (str(other.path),))
+            conn.execute('BEGIN IMMEDIATE')
+            reg = conn.execute(
+                '''SELECT status, sent_result, recv_result FROM main.exchange_reg
+                   WHERE pair_key=? AND exchange_id=?''',
+                (pair_key, exchange_id)).fetchone()
+            if reg is None or reg[0] != EXCHANGE_COMMITTED:
+                conn.rollback()
+                raise HeapError('exchange %r is not committed' % exchange_id)
+            sent_ids = decode_result_ids(reg[1]) or list(sent_ids)
+            received_ids = decode_result_ids(reg[2]) or list(received_ids)
+            send_rows = conn.execute(
+                '''SELECT page, slot, generation, data FROM main.exchange_item
+                   WHERE pair_key=? AND exchange_id=? AND side=? ORDER BY ord''',
+                (pair_key, exchange_id, EXCHANGE_SEND)).fetchall()
+            receive_rows = conn.execute(
+                '''SELECT page, slot, generation, data FROM main.exchange_item
+                   WHERE pair_key=? AND exchange_id=? AND side=? ORDER BY ord''',
+                (pair_key, exchange_id, EXCHANGE_RECEIVE)).fetchall()
+            allocator = Batch(conn)
+
+            if not right_live:
+                # Right must still hold its receive-side sources (the records
+                # listed as ``receive``) at their registered incarnations.
+                pre_right = load_model_schema(conn, EXCHANGE_SCHEMA)
+                plan_right = {
+                    page: [[generation, data] for generation, data in model]
+                    for page, model in pre_right.items()}
+                for page, slot, generation, data in receive_rows:
+                    source = RecordID(page, slot, generation)
+                    current = Batch._live_value(pre_right, source)
+                    if current is None or current != bytes(data):
+                        raise StaleRecord(
+                            'cannot recover the right side of exchange %r'
+                            % exchange_id)
+                    plan_right[page][slot] = [
+                        plan_right[page][slot][0], None]
+                recovered_sent = []
+                max_right = conn.execute(
+                    'SELECT max_pages FROM %s.geometry' % EXCHANGE_SCHEMA
+                ).fetchone()[0]
+                for _, _, _, data in send_rows:
+                    recovered_sent.append(allocator._allocate_in_model(
+                        plan_right, bytes(data), max_right))
+                if recovered_sent != sent_ids:
+                    raise HeapError(
+                        'exchange recovery reproduced different right handles')
+                sizes = [len(data) for model in plan_right.values()
+                         for _, data in model if data is not None]
+                if not capacity_feasible(sizes, max_right):
+                    raise PageFull('exchange recovery exceeds the right capacity')
+                commit_model_schema(conn, EXCHANGE_SCHEMA, plan_right)
+                exchange_hold_check(conn, EXCHANGE_SCHEMA, pre_right)
+
+            if not left_live:
+                # Left's missing side symmetrically purges the send sources
+                # and admits the receive-side bytes.
+                pre_left = load_model_schema(conn, 'main')
+                plan_left = {
+                    page: [[generation, data] for generation, data in model]
+                    for page, model in pre_left.items()}
+                for page, slot, generation, data in send_rows:
+                    source = RecordID(page, slot, generation)
+                    current = Batch._live_value(pre_left, source)
+                    if current is None or current != bytes(data):
+                        raise StaleRecord(
+                            'cannot recover the left side of exchange %r'
+                            % exchange_id)
+                    plan_left[page][slot] = [
+                        plan_left[page][slot][0], None]
+                recovered_received = []
+                max_left = conn.execute(
+                    'SELECT max_pages FROM main.geometry').fetchone()[0]
+                for _, _, _, data in receive_rows:
+                    recovered_received.append(allocator._allocate_in_model(
+                        plan_left, bytes(data), max_left))
+                if recovered_received != received_ids:
+                    raise HeapError(
+                        'exchange recovery reproduced different left handles')
+                sizes = [len(data) for model in plan_left.values()
+                         for _, data in model if data is not None]
+                if not capacity_feasible(sizes, max_left):
+                    raise PageFull('exchange recovery exceeds the left capacity')
+                commit_model_schema(conn, 'main', plan_left)
+                exchange_hold_check(conn, 'main', pre_left)
+
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return list(sent_ids), list(received_ids)
