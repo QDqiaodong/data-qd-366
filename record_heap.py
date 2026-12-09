@@ -38,11 +38,14 @@ and compaction rules.
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import hashlib
 import json
 import os
 import re
+import shutil
 import sqlite3
 import struct
+import tempfile
 import uuid
 
 PAGE_SIZE = 1024
@@ -51,6 +54,9 @@ HEADER = struct.Struct('>4sH')
 ENTRY = struct.Struct('>IHH')
 MAX_GENERATION = (1 << 32) - 1
 MAX_RECORD_PAYLOAD = PAGE_SIZE - HEADER.size - ENTRY.size
+# A page directory entry is 8 bytes, so a real page can never address a slot
+# beyond this index; catalog handles above it are structurally invalid.
+MAX_SLOT_INDEX = (PAGE_SIZE - HEADER.size) // ENTRY.size - 1
 # The guaranteed two-group packing envelope used by extend/recycle.
 GROUP_SLOT_LIMIT = 12
 GROUP_BYTE_LIMIT = 900
@@ -105,6 +111,20 @@ RECLAIM_SCHEMA_SQL = (
         view_id TEXT PRIMARY KEY,
         epoch INTEGER NOT NULL,
         pid INTEGER NOT NULL)''',
+)
+
+# Salvage (``Heap.salvage``) limits and the durable build-state table.
+#
+# A salvage writes a brand-new heap at ``target``.  ``salvage_state`` records
+# where the build is: ``building`` rows are never a deliverable heap, only the
+# ``complete`` phase marks a finished build whose generations match the
+# source's pre-accident state.  Re-running a salvage on a ``building`` target
+# rebuilds it from scratch; a completed one is refused like any official heap.
+MAX_SALVAGE_CATALOG = 16384
+SALVAGE_SCHEMA_SQL = (
+    '''CREATE TABLE IF NOT EXISTS salvage_state (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        phase TEXT NOT NULL)''',
 )
 
 
@@ -864,6 +884,64 @@ def decode_result_ids(text):
             for page, slot, generation in json.loads(text)]
 
 
+# A salvage fingerprint is the SHA-256 of the full live bytes, lowercase hex.
+HEX_DIGEST_RE = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def _table_exists(conn, name):
+    """Whether ``name`` exists in the main schema of ``conn`` (read-only)."""
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (name,)).fetchone() is not None
+
+
+def _table_names(conn):
+    return {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+
+
+def _conn_is_incomplete_salvage(conn):
+    """Judge a read-only connection: no tables at all is an interrupted build."""
+    if conn is None:
+        return False
+    try:
+        names = _table_names(conn)
+        if 'salvage_state' not in names:
+            return 'geometry' not in names
+        row = conn.execute('SELECT phase FROM salvage_state').fetchone()
+    except sqlite3.DatabaseError:
+        return True
+    return row is not None and row[0] != 'complete'
+
+
+def _probe_connection(path):
+    try:
+        return sqlite3.connect(Path(path).absolute().as_uri() + '?mode=ro',
+                               uri=True, timeout=1)
+    except sqlite3.Error:
+        return None
+
+
+def _is_incomplete_salvage(path):
+    """Whether an existing ``path`` is a salvage build not yet completed.
+
+    A target only ever exists at the requested path once a salvage has started
+    creating it (an existing official heap is refused before any write), so a
+    file that lacks both ``salvage_state`` and the ordinary ``geometry`` table
+    -- or whose ``salvage_state`` still says ``building`` -- is an
+    interrupted build.  A completed build carries ``salvage_state='complete'``
+    and is opened normally.
+    """
+    if not Path(path).exists():
+        return False
+    conn = _probe_connection(path)
+    try:
+        return _conn_is_incomplete_salvage(conn)
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 class Heap:
     def __init__(self, path):
         self.path = Path(path).absolute()
@@ -873,10 +951,56 @@ class Heap:
         conn = sqlite3.connect(self.path.as_uri() + '?mode=' + mode, uri=True, isolation_level=None, timeout=4)
         try:
             conn.execute('PRAGMA synchronous=FULL')
+            if not create and _conn_is_incomplete_salvage(conn):
+                raise HeapError('heap is an incomplete salvage build')
+        except (sqlite3.Error, HeapError):
+            conn.close()
+            raise
+        return conn
+
+    def connect_to(self, path, create=False):
+        """Connect to an arbitrary path (used while building a salvage target)."""
+        mode = 'rwc' if create else 'rw'
+        conn = sqlite3.connect(Path(path).absolute().as_uri() + '?mode=' + mode,
+                               uri=True, isolation_level=None, timeout=4)
+        try:
+            conn.execute('PRAGMA synchronous=FULL')
         except sqlite3.Error:
             conn.close()
             raise
         return conn
+
+    @contextmanager
+    def _salvage_snapshot(self):
+        """Yield a connection to a private snapshot of the stopped source.
+
+        Reading the source in place -- even read-only -- can make SQLite
+        create WAL/SHM sidecars next to it.  Salvage must leave the source's
+        persistent files untouched, so the database and any committed WAL are
+        copied into a private temporary directory and read there.  The copy is
+        writable, letting SQLite replay the copied WAL before any page is
+        inspected.
+        """
+        with tempfile.TemporaryDirectory(prefix='salvage-src-') as temp:
+            base = Path(temp) / self.path.name
+            shutil.copyfile(self.path, base)
+            wal = Path(str(self.path) + '-wal')
+            if wal.exists() and wal.stat().st_size:
+                shutil.copyfile(wal, Path(str(base) + '-wal'))
+            conn = sqlite3.connect(base.as_uri() + '?mode=rw', uri=True,
+                                   isolation_level=None, timeout=4)
+            try:
+                conn.execute('PRAGMA cache_size=-256')
+                conn.execute('BEGIN')
+                try:
+                    yield conn
+                finally:
+                    try:
+                        conn.rollback()
+                    except sqlite3.Error:
+                        pass
+            finally:
+                conn.close()
 
     @classmethod
     def initialize(cls, path, max_pages):
@@ -902,6 +1026,366 @@ class Heap:
             if conn.execute('SELECT max_pages FROM geometry').fetchone() != (max_pages,):
                 raise HeapError('existing heap has a different page capacity')
         return heap
+
+    # -- salvage from a damaged, quiescent source -------------------------
+
+    @staticmethod
+    def _parse_salvage_catalog(catalog):
+        """Consume the trusted pre-accident catalog in one forward pass.
+
+        Returns ``(records, fingerprints)`` in catalog order.  Each entry is
+        ``(RecordID, fingerprint-or-None)`` where the fingerprint is the
+        64-character lowercase hex SHA-256 of the full live bytes, and ``None``
+        marks a slot that was already retired before the accident.  A
+        malformed pair or fingerprint, a handle that cannot name a real slot,
+        or the same page slot listed twice (even at another generation)
+        raises ``HeapError``; the whole catalog is bounded by
+        ``MAX_SALVAGE_CATALOG`` entries.
+        """
+        try:
+            iterator = iter(catalog)
+        except TypeError:
+            raise HeapError('catalog must be an iterable of (RecordID, fingerprint) entries')
+        records = []
+        # Store digests as raw 32-byte values; ``None`` marks a retired slot.
+        fingerprints = []
+        seen = set()
+        for item in iterator:
+            if len(records) >= MAX_SALVAGE_CATALOG:
+                raise HeapError('catalog lists more than %d slots' % MAX_SALVAGE_CATALOG)
+            if not isinstance(item, (tuple, list)) or len(item) != 2:
+                raise HeapError('each catalog entry must be a (RecordID, fingerprint) pair')
+            record, fingerprint = item
+            View._validate_identity(record)
+            if not 1 <= record.page <= 65536 or not 0 <= record.slot <= MAX_SLOT_INDEX:
+                raise HeapError('catalog handle has an out-of-range page or slot')
+            if not 1 <= record.generation <= MAX_GENERATION:
+                raise HeapError('catalog handle has an invalid generation')
+            if (record.page, record.slot) in seen:
+                raise HeapError('catalog lists the same page slot twice')
+            seen.add((record.page, record.slot))
+            if fingerprint is not None:
+                if type(fingerprint) is not str or not HEX_DIGEST_RE.fullmatch(fingerprint):
+                    raise HeapError('catalog fingerprint must be 64 lowercase hex characters')
+                fingerprints.append(bytes.fromhex(fingerprint))
+            else:
+                fingerprints.append(None)
+            records.append(record)
+        return records, fingerprints
+
+    @staticmethod
+    def _salvage_page_slots(raw):
+        """Decode one page for salvage, tolerating a corrupt header or entry.
+
+        Returns ``(header_ok, entries, payload)``.  When the header is intact
+        each directory entry is ``(generation, start, size, external)``;
+        ``start`` is ``None`` for a free or external slot.  Extents are *not*
+        required to be in bounds or contiguous, so one overlong slot cannot
+        stop its healthy siblings from being examined.  When the header is
+        unreadable no entry can be trusted: ``entries`` is empty, which makes
+        every inline slot of that page ineligible as a byte source.
+        """
+        if len(raw) != PAGE_SIZE:
+            return False, [], b''
+        magic, count = HEADER.unpack_from(raw)
+        directory_end = HEADER.size + count * ENTRY.size
+        if magic != MAGIC or directory_end > PAGE_SIZE:
+            return False, [], b''
+        entries = []
+        for index in range(count):
+            generation, offset, size = ENTRY.unpack_from(raw, HEADER.size + index * ENTRY.size)
+            if not generation:
+                # A zero generation is a malformed entry, not a broken header:
+                # keep the directory intact so siblings remain checkable, but
+                # mark this slot unusable (generation 0 never matches a handle).
+                entries.append((0, None, 0, False))
+                continue
+            if not size and not offset:
+                entries.append((generation, None, 0, False))
+            elif offset == EXT_MARKER:
+                entries.append((generation, None, 0, True))
+            else:
+                entries.append((generation, offset, size, False))
+        return True, entries, raw[directory_end:]
+
+    def salvage(self, target, catalog):
+        """Rebuild a healthy heap at ``target`` from this damaged source.
+
+        The source is the stopped, damaged repository; its page quota and
+        commit history are readable, the damage is confined to receipt pages
+        and relocated bytes, and its persistent content is never modified.
+        ``catalog`` is the trusted pre-accident directory: an unordered
+        iterator, consumed once, of at most ``MAX_SALVAGE_CATALOG``
+        ``(RecordID, fingerprint)`` entries, one per page slot, each carrying
+        the slot's last confirmed generation and the SHA-256 (lowercase hex)
+        of its live bytes (``None`` for a slot already retired before the
+        accident).  Slots absent from the catalog are never delivered.
+
+        Returns ``(restored, lost)``: surviving handles rescued and surviving
+        handles confirmed lost, each in catalog order.  A surviving slot is
+        restored when its bytes come from an independently verifiable
+        current slot, matching relocated bytes, or a committed version of the
+        exact handle -- every candidate is checked against the catalog
+        fingerprint.  A page with a damaged header contributes no inline
+        bytes; on an intact page one out-of-bounds slot does not block its
+        healthy siblings.  When two slots claim the same or intersecting
+        *valid* inline range, that span proves neither of them (a slot with
+        another verifiable source is still restored).  A same-generation
+        commit whose bytes disagree is a loss, and a retired slot is never
+        delivered even if historical bytes remain.
+
+        Raises ``HeapError`` for an empty, oversized, duplicated or invalid
+        catalog, or when ``target`` is already an official heap.  An
+        interrupted build leaves a target that ordinary opens refuse; retrying
+        with the same path rebuilds it.  Once this returns, ``Heap(target)``
+        reads and writes directly, inheriting the source's page quota,
+        generations and allocation order; a reused slot advances past the
+        pre-accident confirmed generation.
+        """
+        records, fingerprints = self._parse_salvage_catalog(catalog)
+        if not records:
+            raise HeapError('catalog is empty')
+        if not self.path.exists():
+            raise HeapError('source heap does not exist')
+        target_path = Path(target).absolute()
+        if target_path == self.path:
+            raise HeapError('salvage target must differ from the source heap')
+
+        with self._salvage_snapshot() as sources:
+            flags = self._salvage_from_snapshot(
+                sources, target_path, records, fingerprints)
+
+        restored_out = tuple(record for index, record in enumerate(records)
+                             if flags[index] == 1)
+        lost_out = tuple(record for index, record in enumerate(records)
+                         if flags[index] == 2)
+        return restored_out, lost_out
+
+    def _salvage_from_snapshot(self, sources, target_path, records, fingerprints):
+        """Analyse the snapshot and build the target, returning per-slot flags.
+
+        The snapshot is read inside one transaction and streamed one page at a
+        time, so the whole directory is never materialised.  Flags mark each
+        catalog entry: 0 unknown, 1 restored, 2 lost (retired stays 0).
+        """
+        geometry = sources.execute('SELECT max_pages FROM geometry').fetchone()
+        if geometry is None:
+            raise HeapError('source heap has no geometry')
+        max_pages = geometry[0]
+        # A handle must name a page the source quota could ever allocate;
+        # otherwise it is an invalid handle, not merely a missing slot.
+        if any(record.page > max_pages for record in records):
+            raise HeapError('catalog handle has an out-of-range page')
+        has_blob = _table_exists(sources, 'slot_blob')
+        has_hist = _table_exists(sources, 'slot_hist')
+        flags = bytearray(len(records))
+        self._prepare_salvage_target(target_path, max_pages)
+
+        page_map = {}
+        for index, record in enumerate(records):
+            page_map.setdefault(record.page, []).append(index)
+
+        target_conn = self._open_salvage_target(target_path)
+        try:
+            target_conn.execute('BEGIN IMMEDIATE')
+            for page_id in sorted(page_map):
+                entries = page_map[page_id]
+                row = sources.execute(
+                    'SELECT body FROM page WHERE id=?', (page_id,)).fetchone()
+                raw = row[0] if row is not None else None
+                restored = self._salvage_analyse_page(
+                    sources, page_id, raw, records, fingerprints, entries,
+                    has_blob, has_hist)
+                for index in entries:
+                    if fingerprints[index] is not None:
+                        flags[index] = 1 if records[index] in restored else 2
+                self._salvage_write_page(target_conn, page_id,
+                                         records, restored, entries)
+            target_conn.execute('UPDATE salvage_state SET phase=? WHERE id=1',
+                                ('complete',))
+            target_conn.commit()
+            # Fold the whole build into the main database file now, so an
+            # immediate reopen does not have to replay a large WAL.
+            target_conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except BaseException:
+            try:
+                target_conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            target_conn.close()
+        return flags
+
+    def _salvage_analyse_page(self, source, page_id, raw, records,
+                              fingerprints, entries, has_blob, has_hist):
+        """Classify every catalog slot on one page, returning restored bytes.
+
+        Returns ``{record: bytes}`` for the slots with a verified source.  All
+        other non-retired slots are losses (the caller derives that from the
+        absence of an entry).  ``raw`` is ``None`` when the source has no page
+        row for this id (bytes may still survive in relocated storage or
+        history).
+        """
+        if raw is None:
+            header_ok, page_entries, payload = False, [], b''
+        else:
+            header_ok, page_entries, payload = self._salvage_page_slots(raw)
+        base = HEADER.size + len(page_entries) * ENTRY.size
+
+        def entry_for(record):
+            if not header_ok or record.slot >= len(page_entries):
+                return None
+            return page_entries[record.slot]
+
+        def valid_span(entry):
+            if entry is None:
+                return None
+            generation, start, size, external = entry
+            if external or start is None or not size:
+                return None
+            if start < base or start + size > PAGE_SIZE:
+                return None
+            return start, start + size
+
+        # Every *valid* claimed inline range on the page, for contention.
+        all_spans = []
+        for other_slot, other_entry in enumerate(page_entries):
+            span = valid_span(other_entry)
+            if span is not None:
+                all_spans.append((span[0], span[1], other_slot))
+
+        restored = {}
+        for index in entries:
+            record = records[index]
+            fingerprint = fingerprints[index]
+            if fingerprint is None:
+                continue  # retired: never delivered, even with lingering bytes
+            entry = entry_for(record)
+
+            def contested():
+                span = valid_span(entry)
+                if span is None:
+                    return False
+                return any(other_slot != record.slot and span[0] < end and start < span[1]
+                           for start, end, other_slot in all_spans)
+
+            data = None
+            # 1. An independently verifiable *current* slot: the page header
+            #    must be intact, its own directory entry must still carry the
+            #    confirmed generation, and the extent must be wholly in bounds
+            #    and not contested by a sibling's overlapping valid range.
+            if entry is not None and entry[0] == record.generation and not contested():
+                span = valid_span(entry)
+                if span is not None:
+                    start, end = span
+                    candidate = payload[start - base:end - base]
+                    if hashlib.sha256(candidate).digest() == fingerprint:
+                        data = candidate
+            # 2. Relocated bytes belonging to the same incarnation.  These are
+            #    independent of the page directory, so a broken header or a
+            #    reused slot does not disqualify them.
+            if data is None and has_blob:
+                row = source.execute(
+                    'SELECT generation, data FROM slot_blob WHERE page=? AND slot=?',
+                    (page_id, record.slot)).fetchone()
+                if row is not None and row[0] == record.generation:
+                    candidate = bytes(row[1])
+                    if hashlib.sha256(candidate).digest() == fingerprint:
+                        data = candidate
+            # 3. A committed version of exactly this handle.  A same-generation
+            #    commit whose bytes disagree cannot be used, so it stays lost.
+            if data is None and has_hist:
+                rows = source.execute(
+                    'SELECT data FROM slot_hist WHERE page=? AND slot=? AND generation=?',
+                    (page_id, record.slot, record.generation)).fetchall()
+                for (stored,) in rows:
+                    if stored is not None:
+                        candidate = bytes(stored)
+                        if hashlib.sha256(candidate).digest() == fingerprint:
+                            data = candidate
+                            break
+            if data is not None:
+                restored[record] = data
+        return restored
+
+    def _salvage_write_page(self, conn, page_id, records, restored, entries):
+        """Encode one final page into the target and baseline its history."""
+        slots = sorted((records[index].slot, records[index]) for index in entries)
+        highest = max(slot for slot, _ in slots) if slots else -1
+        model = [[1, None] for _ in range(highest + 1)]
+        for slot, record in slots:
+            model[slot] = [record.generation, restored.get(record)]
+        slot_tuples = []
+        cursor = HEADER.size + len(model) * ENTRY.size
+        for generation, data in model:
+            if data is None:
+                slot_tuples.append((generation, None))
+            elif cursor + len(data) <= PAGE_SIZE:
+                slot_tuples.append((generation, data))
+                cursor += len(data)
+            else:
+                slot_tuples.append((generation, EXTERNAL))
+        conn.execute('INSERT INTO page VALUES (?,?)', (page_id, encode_page(slot_tuples)))
+        for index, (generation, data) in enumerate(model):
+            if data is not None and slot_tuples[index][1] is EXTERNAL:
+                conn.execute('INSERT INTO slot_blob(page, slot, generation, data) '
+                             'VALUES (?,?,?,?)', (page_id, index, generation, data))
+            conn.execute('INSERT INTO slot_hist(page, slot, epoch, generation, data) '
+                         'VALUES (?,?,?,?,?)', (page_id, index, 1, generation, data))
+
+    def _prepare_salvage_target(self, target_path, max_pages):
+        """Create or replace the target's ``building`` scaffolding.
+
+        An existing file is only acceptable if it is a salvage build that was
+        interrupted before completion; an official heap is refused.  Replacing
+        a leftover removes its sidecar WAL/SHM files and any leftover
+        ``.salvage-*`` temporary, so no stale state can confuse the rebuild.
+        """
+        if target_path.exists():
+            if not target_path.is_file():
+                raise HeapError('salvage target is not a database file')
+            if not _is_incomplete_salvage(target_path):
+                raise HeapError('salvage target is already an official heap')
+            for suffix in ('', '-wal', '-shm'):
+                candidate = Path(str(target_path) + suffix)
+                if candidate.exists():
+                    candidate.unlink()
+            for leftover in target_path.parent.glob('.salvage-*'):
+                try:
+                    leftover.unlink()
+                except OSError:
+                    pass
+        conn = self.connect_to(target_path, create=True)
+        try:
+            if conn.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
+                raise HeapError('SQLite WAL is unavailable')
+            conn.execute('PRAGMA synchronous=FULL')
+            conn.execute('PRAGMA cache_size=-256')
+            conn.execute('BEGIN IMMEDIATE')
+            conn.execute('CREATE TABLE geometry '
+                         '(id INTEGER PRIMARY KEY CHECK(id=1), max_pages INTEGER NOT NULL)')
+            conn.execute('CREATE TABLE page (id INTEGER PRIMARY KEY, body BLOB NOT NULL)')
+            conn.execute('''CREATE TABLE slot_blob (
+                page INTEGER NOT NULL, slot INTEGER NOT NULL,
+                generation INTEGER NOT NULL, data BLOB NOT NULL,
+                PRIMARY KEY (page, slot))''')
+            for statement in RECLAIM_SCHEMA_SQL:
+                conn.execute(statement)
+            for statement in SALVAGE_SCHEMA_SQL:
+                conn.execute(statement)
+            conn.execute('INSERT INTO geometry VALUES (1,?)', (max_pages,))
+            conn.execute('INSERT INTO heap_meta(id, epoch) VALUES (1, 1)')
+            conn.execute('INSERT INTO salvage_state VALUES (1, ?)', ('building',))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _open_salvage_target(self, target_path):
+        conn = self.connect_to(target_path, create=False)
+        conn.execute('PRAGMA cache_size=-256')
+        conn.execute('PRAGMA synchronous=FULL')
+        return conn
 
     def _ensure_reclaim_schema(self, conn):
         # CREATE TABLE IF NOT EXISTS for an existing schema is a read-only
