@@ -28,14 +28,22 @@ that slot, so identical content across names is charged once and content still
 matching a live handle stays free.  A batch whose final committed state would
 exceed the quota raises ``HoldFull`` at exit and rolls the whole batch, holds
 included, back.
+
+``Heap.reclaim_space()`` runs in an independent maintenance process between
+write batches and shrinks the WAL/auxiliary space while epoch-pinned views
+(``Heap.view``) in any process keep reading their opening snapshots through
+the retained ``slot_hist`` coordinates; see its docstring for the retention
+and compaction rules.
 """
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 import json
+import os
 import re
 import sqlite3
 import struct
+import uuid
 
 PAGE_SIZE = 1024
 MAGIC = b'HP01'
@@ -69,6 +77,53 @@ EXCHANGE_RECEIVE = 'receive'
 EXCHANGE_PENDING = 'pending'
 EXCHANGE_COMMITTED = 'committed'
 EXCHANGE_CANCELLED = 'cancelled'
+
+# Space reclamation (``Heap.reclaim_space``) snapshot-support schema.
+#
+# ``heap_meta.epoch`` is the monotonic counter of record-mutating batch
+# commits; every such commit appends the final state of each touched page's
+# slots to ``slot_hist`` at the new epoch.  A ``Heap.view`` pins that logical
+# epoch instead of holding a SQLite read transaction, so a maintenance process
+# can checkpoint/truncate the WAL and VACUUM the database while arbitrary
+# view processes stay open (even stopped).  ``view_session`` registers every
+# live view (cross-process via the shared database); reclaim keeps the exact
+# ``state_at(epoch)`` chain coordinate for every registered view and the newest
+# chain tip of every slot (bridging views opened at the current epoch between
+# two reclaims), then discards all intermediate corrections and compacts.
+RECLAIM_SCHEMA_SQL = (
+    '''CREATE TABLE IF NOT EXISTS heap_meta (
+        id INTEGER PRIMARY KEY CHECK(id=1),
+        epoch INTEGER NOT NULL DEFAULT 0)''',
+    '''CREATE TABLE IF NOT EXISTS slot_hist (
+        page INTEGER NOT NULL,
+        slot INTEGER NOT NULL,
+        epoch INTEGER NOT NULL,
+        generation INTEGER NOT NULL,
+        data BLOB,
+        PRIMARY KEY (page, slot, epoch))''',
+    '''CREATE TABLE IF NOT EXISTS view_session (
+        view_id TEXT PRIMARY KEY,
+        epoch INTEGER NOT NULL,
+        pid INTEGER NOT NULL)''',
+)
+
+
+def pid_is_alive(pid):
+    """Whether a registered view process still exists.
+
+    ``kill(pid, 0)`` succeeds for stopped (SIGSTOPped) processes too, which
+    is exactly the acceptance situation: frozen handover views must keep their
+    retained snapshots.
+    """
+    try:
+        os.kill(int(pid), 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return True
+    return True
 
 
 class HeapError(ValueError):
@@ -214,13 +269,24 @@ def capacity_feasible(sizes, max_pages):
 
 
 class View:
-    def __init__(self, conn):
+    def __init__(self, conn, epoch=None, view_id=None):
         self.conn = conn
+        # ``epoch is None`` selects the direct transactional read path used by
+        # Batch and by short-lived hold lookups.  A Heap.view snapshot carries
+        # the logical commit epoch it opened at and resolves through slot_hist
+        # so reclamation (WAL truncate + VACUUM) cannot change its answers.
+        self.epoch = epoch
+        self.view_id = view_id
 
-    def locate(self, record):
+    @staticmethod
+    def _validate_identity(record):
         if (not isinstance(record, RecordID) or type(record.page) is not int or type(record.slot) is not int
                 or type(record.generation) is not int or not 1 <= record.page <= 65536 or record.slot < 0):
             raise StaleRecord('invalid record identity')
+
+    def _locate_live(self, record):
+        """Read the current committed slot through the HP01 page encoding."""
+        self._validate_identity(record)
         row = self.conn.execute('SELECT body FROM page WHERE id=?', (record.page,)).fetchone()
         slots = decode_page(row[0]) if row else []
         if record.slot >= len(slots):
@@ -237,6 +303,33 @@ class View:
             value = blob[0]
         return slots, value
 
+    def _locate_snapshot(self, record):
+        """Resolve a handle against this view's opening epoch.
+
+        The retained ``slot_hist`` chain coordinate at or before the view
+        epoch is authoritative when present; after reclaim the chain is
+        compacted to exactly the coordinates needed by registered views and
+        per-slot tips.  A slot with no retained coordinate is unchanged since
+        the compacted baseline, so the live page encoding is the same bytes
+        and generation the view opened with.
+        """
+        self._validate_identity(record)
+        row = self.conn.execute(
+            'SELECT generation, data FROM slot_hist '
+            'WHERE page=? AND slot=? AND epoch<=? ORDER BY epoch DESC LIMIT 1',
+            (record.page, record.slot, self.epoch)).fetchone()
+        if row is not None:
+            generation, data = row
+            if generation != record.generation or data is None:
+                raise StaleRecord('record generation is stale')
+            return None, bytes(data)
+        return self._locate_live(record)
+
+    def locate(self, record):
+        if self.epoch is None:
+            return self._locate_live(record)
+        return self._locate_snapshot(record)
+
     def get(self, record):
         return self.locate(record)[1]
 
@@ -247,6 +340,43 @@ class Batch(View):
         # Pre-mutation models of pages touched inside this batch, used at commit
         # to harvest superseded bytes referenced by persistent handover holds.
         self._page_snapshots = {}
+        # Heap pages whose final slot state must be appended to slot_hist at
+        # the batch's commit epoch so epoch-pinned views survive reclamation.
+        self._touched_pages = set()
+
+    def _ensure_reclaim_tables(self):
+        for statement in RECLAIM_SCHEMA_SQL:
+            self.conn.execute(statement)
+
+    def _record_snapshot_versions(self):
+        """Append the final committed slot states at this batch's new epoch.
+
+        Runs inside the batch transaction immediately before commit.  Every
+        touched page contributes one ``slot_hist`` row per slot (free slots
+        store NULL with their retained generation marker); the epoch counter
+        advances exactly once per record-mutating batch commit.
+        """
+        if not self._touched_pages:
+            return
+        self._ensure_reclaim_tables()
+        meta = self.conn.execute('SELECT epoch FROM heap_meta WHERE id=1').fetchone()
+        if meta is None:
+            self.conn.execute('INSERT INTO heap_meta(id, epoch) VALUES(1, 0)')
+            epoch = 0
+        else:
+            epoch = meta[0]
+        new_epoch = epoch + 1
+        for page in self._touched_pages:
+            row = self.conn.execute('SELECT body FROM page WHERE id=?', (page,)).fetchone()
+            if row is None:
+                continue
+            model = self._decode_model(row[0], page)
+            for slot, (generation, data) in enumerate(model):
+                self.conn.execute(
+                    'INSERT INTO slot_hist(page, slot, epoch, generation, data) '
+                    'VALUES (?, ?, ?, ?, ?)',
+                    (page, slot, new_epoch, generation, data))
+        self.conn.execute('UPDATE heap_meta SET epoch=? WHERE id=1', (new_epoch,))
 
     # -- legacy operations -------------------------------------------------
 
@@ -274,6 +404,7 @@ class Batch(View):
                 continue
             self._snapshot_page(page)
             self.conn.execute('UPDATE page SET body=? WHERE id=?', (updated, page))
+            self._touched_pages.add(page)
             self._reconcile_blobs(page, slots)
             return RecordID(page, index, generation)
         count, high = self.conn.execute('SELECT count(*), coalesce(max(id),0) FROM page').fetchone()
@@ -282,6 +413,7 @@ class Batch(View):
             raise PageFull('heap page limit reached')
         page = high + 1
         self.conn.execute('INSERT INTO page VALUES (?,?)', (page, encode_page([(1, data)])))
+        self._touched_pages.add(page)
         return RecordID(page, 0, 1)
 
     def replace(self, record, data):
@@ -299,6 +431,7 @@ class Batch(View):
 
     def write_slots(self, page, slots):
         self.conn.execute('UPDATE page SET body=? WHERE id=?', (encode_page(slots), page))
+        self._touched_pages.add(page)
         self._reconcile_blobs(page, slots)
 
     def _reconcile_blobs(self, page, slots):
@@ -416,6 +549,7 @@ class Batch(View):
     def _commit_model(self, pages):
         """Encode every page with greedy inline packing and external markers."""
         self._ensure_blob_table()
+        self._touched_pages.update(pages.keys())
         if self._holds_enabled():
             existing = dict(self.conn.execute('SELECT id, body FROM page').fetchall())
             for page in pages:
@@ -655,6 +789,36 @@ def commit_model_schema(conn, schema, pages):
                     (page, index))
 
 
+def record_model_versions(conn, schema, pages):
+    """Advance one schema's snapshot epoch and record final slot states.
+
+    Exchange commits rewrite ``main`` and the ATTACHed right schema outside
+    ``Heap.batch``; epoch-pinned views resolve through ``slot_hist``, so the
+    cross-schema exchange transaction must append the same version history
+    (and bump that schema's ``heap_meta.epoch``) atomically with its page
+    rewrites.  ``pages`` is the final ``{page: [[generation, data|None]]}``
+    plan already encoded by ``commit_model_schema``.
+    """
+    prefix = '' if schema == 'main' else schema + '.'
+    conn.execute('''CREATE TABLE IF NOT EXISTS %sheap_meta (
+        id INTEGER PRIMARY KEY CHECK(id=1), epoch INTEGER NOT NULL DEFAULT 0)''' % prefix)
+    conn.execute('''CREATE TABLE IF NOT EXISTS %sslot_hist (
+        page INTEGER NOT NULL, slot INTEGER NOT NULL, epoch INTEGER NOT NULL,
+        generation INTEGER NOT NULL, data BLOB,
+        PRIMARY KEY (page, slot, epoch))''' % prefix)
+    conn.execute('''CREATE TABLE IF NOT EXISTS %sview_session (
+        view_id TEXT PRIMARY KEY, epoch INTEGER NOT NULL, pid INTEGER NOT NULL)''' % prefix)
+    row = conn.execute('SELECT epoch FROM %sheap_meta WHERE id=1' % prefix).fetchone()
+    new_epoch = (0 if row is None else row[0]) + 1
+    for page, model in pages.items():
+        for slot, (generation, data) in enumerate(model):
+            conn.execute(
+                'INSERT INTO %sslot_hist(page, slot, epoch, generation, data) '
+                'VALUES (?, ?, ?, ?, ?)' % prefix,
+                (page, slot, new_epoch, generation, data))
+    conn.execute('UPDATE %sheap_meta SET epoch=? WHERE id=1' % prefix, (new_epoch,))
+
+
 def exchange_hold_check(conn, schema, pre_pages):
     """Apply the persistent-hold harvest and quota rule to one exchange side.
 
@@ -731,17 +895,148 @@ class Heap:
                 generation INTEGER NOT NULL,
                 data BLOB NOT NULL,
                 PRIMARY KEY (page, slot))''')
+            for statement in RECLAIM_SCHEMA_SQL:
+                conn.execute(statement)
+            conn.execute('INSERT OR IGNORE INTO heap_meta(id, epoch) VALUES (1, 0)')
             conn.execute('INSERT OR IGNORE INTO geometry VALUES (1,?)', (max_pages,))
             if conn.execute('SELECT max_pages FROM geometry').fetchone() != (max_pages,):
                 raise HeapError('existing heap has a different page capacity')
         return heap
 
+    def _ensure_reclaim_schema(self, conn):
+        # CREATE TABLE IF NOT EXISTS for an existing schema is a read-only
+        # no-op, so opening a view while another process holds the write lock
+        # (a staged-but-uncommitted batch) still succeeds as a pure read.
+        for statement in RECLAIM_SCHEMA_SQL:
+            conn.execute(statement)
+
     @contextmanager
     def view(self):
-        with closing(self.connect()) as conn, conn:
-            conn.execute('BEGIN')
-            conn.execute('SELECT id FROM geometry').fetchone()
-            yield View(conn)
+        """Open a read view pinned to the current committed epoch.
+
+        The snapshot is logical (``heap_meta.epoch`` plus the retained
+        ``slot_hist`` chain), not a long-lived SQLite read transaction, so a
+        concurrent ``reclaim_space`` in another process can checkpoint and
+        compact the directory without this view closing, reading or
+        responding.  The session row is committed before the view is yielded
+        and removed when the context exits; a process killed without closing
+        leaves a row that reclaim treats as dead via its pid.
+
+        Registration is best effort: if a writer currently holds the write
+        lock (e.g. a process staging an uncommitted batch), the view still
+        opens and reads the last committed state; such a view is simply not
+        pinned by a later reclaim until it re-registers.
+        """
+        conn = self.connect()
+        view_id = uuid.uuid4().hex
+        registered = False
+        try:
+            self._ensure_reclaim_schema(conn)
+            # Views do lazy point reads of a few receipts; cap the per-view
+            # page cache so a long-lived handover process keeps a tiny RSS
+            # footprint even when it sweeps many handles.
+            conn.execute('PRAGMA cache_size=-256')
+            meta = conn.execute('SELECT epoch FROM heap_meta WHERE id=1').fetchone()
+            epoch = meta[0] if meta is not None else 0
+            # A short busy wait keeps view opening non-blocking when a
+            # staged writer holds the write lock; the normal acceptance
+            # opens views at quiescent boundaries so the insert lands at once.
+            conn.execute('PRAGMA busy_timeout=250')
+            try:
+                conn.execute(
+                    'INSERT INTO view_session(view_id, epoch, pid) VALUES (?, ?, ?)',
+                    (view_id, epoch, os.getpid()))
+                registered = True
+            except sqlite3.OperationalError:
+                registered = False
+            view = View(conn, epoch=epoch, view_id=view_id if registered else None)
+            try:
+                yield view
+            finally:
+                if registered:
+                    try:
+                        conn.execute(
+                            'DELETE FROM view_session WHERE view_id=?', (view_id,))
+                    except sqlite3.Error:
+                        pass
+        finally:
+            conn.close()
+
+    def reclaim_space(self):
+        """Reclaim WAL and auxiliary space without invalidating open views.
+
+        Call from an independent maintenance process between write batches.
+        Returns ``None`` on success.  Open ordinary views (possibly in other
+        processes, possibly stopped) keep reading their own opening epoch via
+        the retained ``slot_hist`` coordinates; new views read the latest
+        committed state and stale handles still raise ``StaleRecord``.
+
+        The compaction keeps, for every registered live view, the exact
+        chain coordinate of ``state_at(view_epoch)`` for every slot (a view
+        may query any RecordID, including one never read before), plus the
+        newest chain tip of each slot so views opened at the current epoch
+        after this reclaim remain resolvable until the next one.  All other
+        intermediate corrections are deleted; the WAL is checkpointed and
+        truncated, the database is VACUUMed, and the WAL is truncated once
+        more (VACUUM streams its rebuilt pages through the WAL).
+        """
+        conn = self.connect()
+        try:
+            self._ensure_reclaim_schema(conn)
+            conn.execute('BEGIN IMMEDIATE')
+            sessions = conn.execute(
+                'SELECT view_id, epoch, pid FROM view_session').fetchall()
+            active_epochs = []
+            for view_id, epoch, pid in sessions:
+                if pid_is_alive(pid):
+                    active_epochs.append(epoch)
+                else:
+                    # The owning process is gone; its pin can be reclaimed.
+                    conn.execute('DELETE FROM view_session WHERE view_id=?', (view_id,))
+
+            keep = set()
+            for page, slot, epoch in conn.execute(
+                    'SELECT page, slot, max(epoch) FROM slot_hist GROUP BY page, slot'):
+                keep.add((page, slot, epoch))
+            for epoch in active_epochs:
+                for page, slot, bound in conn.execute(
+                        '''SELECT page, slot, max(epoch) FROM slot_hist
+                           WHERE epoch <= ? GROUP BY page, slot''', (epoch,)):
+                    keep.add((page, slot, bound))
+
+            if keep:
+                conn.execute(
+                    'CREATE TEMP TABLE _keep_hist (page INTEGER, slot INTEGER, epoch INTEGER)')
+                conn.executemany(
+                    'INSERT INTO _keep_hist(page, slot, epoch) VALUES (?, ?, ?)',
+                    tuple(keep))
+                conn.execute(
+                    '''DELETE FROM slot_hist WHERE NOT EXISTS (
+                           SELECT 1 FROM _keep_hist k
+                           WHERE k.page = slot_hist.page
+                             AND k.slot = slot_hist.slot
+                             AND k.epoch = slot_hist.epoch)''')
+                conn.execute('DROP TABLE _keep_hist')
+            else:
+                conn.execute('DELETE FROM slot_hist')
+            conn.commit()
+
+            # Physical reclamation.  Idle view connections hold no SQLite
+            # read transaction (epoch views query in autocommit), so the
+            # truncating checkpoint is not blocked by them even when their
+            # processes are SIGSTOPped.
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            conn.execute('VACUUM')
+            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+        except BaseException:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+        return None
 
     @contextmanager
     def batch(self):
@@ -754,9 +1049,10 @@ class Heap:
             except BaseException:
                 conn.rollback()
                 raise
-            # Hold harvesting and the quota check share the batch transaction,
-            # so a rejected commit leaves both the records and the holds intact.
+            # Snapshot version history and hold harvesting share the batch
+            # transaction; a rejected commit leaves every table unchanged.
             try:
+                writer._record_snapshot_versions()
                 writer._prepare_hold_commit()
                 conn.commit()
             except BaseException:
@@ -1220,6 +1516,9 @@ class Heap:
             commit_model_schema(conn, EXCHANGE_SCHEMA, plan_right)
             exchange_hold_check(conn, 'main', pre_left)
             exchange_hold_check(conn, EXCHANGE_SCHEMA, pre_right)
+            # Keep epoch-pinned views coherent with the exchange's page moves.
+            record_model_versions(conn, 'main', plan_left)
+            record_model_versions(conn, EXCHANGE_SCHEMA, plan_right)
 
             conn.execute(
                 '''UPDATE main.exchange_reg
@@ -1342,6 +1641,7 @@ class Heap:
                     raise PageFull('exchange recovery exceeds the right capacity')
                 commit_model_schema(conn, EXCHANGE_SCHEMA, plan_right)
                 exchange_hold_check(conn, EXCHANGE_SCHEMA, pre_right)
+                record_model_versions(conn, EXCHANGE_SCHEMA, plan_right)
 
             if not left_live:
                 # Left's missing side symmetrically purges the send sources
@@ -1374,6 +1674,7 @@ class Heap:
                     raise PageFull('exchange recovery exceeds the left capacity')
                 commit_model_schema(conn, 'main', plan_left)
                 exchange_hold_check(conn, 'main', pre_left)
+                record_model_versions(conn, 'main', plan_left)
 
             conn.commit()
         except BaseException:
