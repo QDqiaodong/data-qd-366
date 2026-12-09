@@ -34,11 +34,23 @@ write batches and shrinks the WAL/auxiliary space while epoch-pinned views
 (``Heap.view``) in any process keep reading their opening snapshots through
 the retained ``slot_hist`` coordinates; see its docstring for the retention
 and compaction rules.
+
+``Heap.apply_corrections(source)`` consumes a calibration-desk ``RCF1``
+binary packet from a forward-only, short-read byte stream and corrects only
+the still-matching segments of the named receipts, never whole replacements.
+The packet is fully parsed and checksummed (and any structural problem raised
+as ``PatchFormat``) before a single committed byte is inspected, so a format
+error always wins over a content (``StaleRecord``) mismatch; on success every
+segment takes effect in one transaction while unspecified bytes, handles and
+the page quota are preserved, the hold quota still applies (``HoldFull``),
+and a failed or half-received packet leaves the pre-correction heap intact.
 """
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+import array
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -83,6 +95,19 @@ EXCHANGE_RECEIVE = 'receive'
 EXCHANGE_PENDING = 'pending'
 EXCHANGE_COMMITTED = 'committed'
 EXCHANGE_CANCELLED = 'cancelled'
+
+# Binary correction packet (``Heap.apply_corrections``) format.  The fixed
+# header is the four-byte magic plus an unsigned 32-bit fragment count.  Each
+# fragment then carries big-endian page (u32), slot (u16), generation (u32),
+# offset (u16) and length (u16), followed by ``length`` old bytes and the same
+# number of new bytes.  A 32-byte SHA-256 over every preceding byte closes the
+# packet and the stream must end immediately afterwards.
+RCF1_MAGIC = b'RCF1'
+RCF1_HEADER = struct.Struct('>4sI')
+RCF1_FIELD = struct.Struct('>IHIHH')
+RCF1_DIGEST_SIZE = hashlib.sha256().digest_size
+RCF1_MIN_FRAGMENTS = 1
+RCF1_MAX_FRAGMENTS = 16384
 
 # Space reclamation (``Heap.reclaim_space``) snapshot-support schema.
 #
@@ -160,6 +185,10 @@ class PageFull(HeapError):
 
 class HoldFull(HeapError):
     """Raised at batch exit when its final state would exceed the hold quota."""
+
+
+class PatchFormat(HeapError):
+    """A binary correction (``RCF1``) packet is malformed or out of range."""
 
 
 @dataclass(frozen=True)
@@ -286,6 +315,80 @@ def capacity_feasible(sizes, max_pages):
         return True
     return _pack_possible((size + ENTRY.size for size in sizes),
                           max_pages, PAGE_SIZE - HEADER.size)
+
+
+class _RCF1Reader:
+    """Forward-only, short-read tolerant view over a correction packet.
+
+    ``source.read(n)`` may return fewer than ``n`` bytes and an empty result
+    means the stream ended; there is no rewind.  Every byte actually consumed
+    is folded into the running SHA-256 so the trailing digest can be checked
+    without retaining the packet.  A stream that ends while more bytes are
+    required raises :class:`PatchFormat` (truncation), never a partial value.
+    """
+
+    def __init__(self, source):
+        if not hasattr(source, 'read') or not callable(source.read):
+            raise PatchFormat('correction source must provide a read method')
+        self.source = source
+        self.hasher = hashlib.sha256()
+
+    def read(self, size, hashed=True):
+        if size <= 0:
+            return b''
+        chunks = []
+        remaining = size
+        while remaining:
+            try:
+                chunk = self.source.read(remaining)
+            except PatchFormat:
+                raise
+            except OSError as exc:
+                raise PatchFormat('correction stream became unreadable: %s' % exc)
+            if chunk is None:
+                chunk = b''
+            if type(chunk) is not bytes:
+                raise PatchFormat('correction source must yield bytes')
+            if not chunk:
+                raise PatchFormat('correction packet is truncated')
+            if len(chunk) > remaining:
+                # The contract permits short reads only; an overshoot would
+                # mean the framing of the non-rewindable stream is lost.
+                raise PatchFormat('correction source returned more bytes than requested')
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        data = chunks[0] if len(chunks) == 1 else b''.join(chunks)
+        if hashed:
+            self.hasher.update(data)
+        return data
+
+    def unpack(self, structure):
+        return structure.unpack(self.read(structure.size))
+
+    def digest_so_far(self):
+        return self.hasher.copy().digest()
+
+    def read_digest(self):
+        """Read the trailing SHA-256 without folding it into the running hash.
+
+        The digest covers every packet byte preceding itself, so the trailer
+        must be consumed raw.
+        """
+        return self.read(RCF1_DIGEST_SIZE, hashed=False)
+
+    def require_end(self):
+        """Assert the underlying stream has no further bytes.
+
+        The digest is already complete, so any byte found here is not folded
+        into the hash; a source that serves short reads still reports a single
+        byte via this call instead of smuggling it past an earlier request.
+        """
+        try:
+            extra = self.source.read(1)
+        except OSError as exc:
+            raise PatchFormat('correction stream became unreadable: %s' % exc)
+        if extra:
+            raise PatchFormat('RCF1 packet carries extra trailing bytes')
 
 
 class View:
@@ -1520,6 +1623,219 @@ class Heap:
             raise
         finally:
             conn.close()
+        return None
+
+    # -- streaming binary corrections (RCF1) ------------------------------
+
+    @staticmethod
+    def _correction_key(record):
+        """Compact integer identity of one ``RecordID`` for dictionary keys."""
+        return (record[0] << 40) | (record[1] << 32) | record[2]
+
+    def apply_corrections(self, source):
+        """Apply a calibration-desk ``RCF1`` binary correction packet.
+
+        The packet is streamed from ``source`` (whose ``read(n)`` may return
+        fewer than ``n`` bytes; an empty read ends the stream, and no rewind
+        is possible).  Format problems -- a bad header, an out-of-range page,
+        slot, generation or nonempty segment, conflicting overlaps between
+        fragments of the same handle, truncation, a bad SHA-256 trailer, or
+        extra bytes after the trailer -- raise :class:`PatchFormat` and take
+        precedence over every content check.
+
+        Once the whole packet is known to be well formed, every old byte run
+        must match the same single currently committed state of its receipt:
+        a dead/stale handle, a receipt shorter than a fragment's end, or any
+        mismatched old byte raises :class:`StaleRecord` and changes nothing.
+        On success all segments take effect together; unspecified bytes,
+        handles and the page quota are all preserved.  Corrections still obey
+        the persistent retention quota: an over-quota packet raises
+        :class:`HoldFull` (and rolls back) just like an ordinary batch.
+        Returns ``None``.
+        """
+        # The fragment payloads (old + new bytes) can total well above the RSS
+        # budget, so they are spooled to a private unlinked temporary file and
+        # re-read in order; only compact integer metadata stays resident.
+        with closing(self.connect()) as geo_conn:
+            max_pages, = geo_conn.execute(
+                'SELECT max_pages FROM geometry').fetchone()
+
+        # Validate the source shape before allocating the spool so a rejected
+        # non-stream leaves no temporary file behind.
+        reader = _RCF1Reader(source)
+        spool = tempfile.TemporaryFile(prefix='rcf1-')
+        # One compact entry per fragment, linked by RecordID group and by page
+        # so both overlap checking and page-by-page application stay streamed.
+        slots = array.array('H')
+        generations = array.array('I')
+        offsets = array.array('H')
+        lengths = array.array('H')
+        spool_offsets = array.array('Q')
+        group_next = array.array('i')
+        page_next = array.array('i')
+        group_head = {}
+        page_head = array.array('i', [-1]) * (max_pages + 1)
+        fragment_count = 0
+        try:
+            # ---- Phase 1: stream, validate framing, spool the bytes -------
+            magic, count = reader.unpack(RCF1_HEADER)
+            if magic != RCF1_MAGIC or not RCF1_MIN_FRAGMENTS <= count <= RCF1_MAX_FRAGMENTS:
+                raise PatchFormat('invalid RCF1 header or fragment count')
+            for index in range(count):
+                page, slot, generation, offset, length = reader.unpack(RCF1_FIELD)
+                if not 1 <= page <= max_pages or slot > MAX_SLOT_INDEX \
+                        or not 1 <= generation <= MAX_GENERATION or not length \
+                        or offset + length > MAX_RECORD_PAYLOAD:
+                    raise PatchFormat('RCF1 fragment has an out-of-range field')
+                old_pos = spool.tell()
+                spool.write(reader.read(length))
+                spool.write(reader.read(length))
+                spool_offsets.append(old_pos)
+                slots.append(slot)
+                generations.append(generation)
+                offsets.append(offset)
+                lengths.append(length)
+                key = self._correction_key((page, slot, generation))
+                head = group_head.get(key, -1)
+                group_next.append(head)
+                group_head[key] = fragment_count
+                page_next.append(page_head[page])
+                page_head[page] = fragment_count
+                fragment_count += 1
+            expected = reader.read_digest()
+            if not hmac.compare_digest(expected, reader.digest_so_far()):
+                raise PatchFormat('RCF1 checksum does not match the packet bytes')
+            # The stream must end immediately after the 32-byte digest.
+            reader.require_end()
+
+            # ---- Phase 2a: structural overlap consistency ---------------
+            # All of this is format validation, so it still precedes every
+            # StaleRecord check.  A group whose fragments intersect must agree
+            # on both the old and the new byte at every shared position.  The
+            # merged old/new runs (one entry per covered position) are reused
+            # for verification and application so a shared byte is corrected
+            # exactly once.
+            merged_groups = {}
+            for key, head in group_head.items():
+                if group_next[head] < 0:
+                    continue  # single fragment: nothing can conflict
+                old_merged = bytearray()
+                new_merged = bytearray()
+                covered = bytearray()
+                cursor = head
+                while cursor >= 0:
+                    start = offsets[cursor]
+                    size = lengths[cursor]
+                    end = start + size
+                    spool.seek(spool_offsets[cursor])
+                    old_bytes = spool.read(size)
+                    new_bytes = spool.read(size)
+                    if end > len(covered):
+                        old_merged.extend(b'\x00' * (end - len(covered)))
+                        new_merged.extend(b'\x00' * (end - len(covered)))
+                        covered.extend(b'\x00' * (end - len(covered)))
+                    for position in range(start, end):
+                        rel = position - start
+                        if covered[position]:
+                            if old_merged[position] != old_bytes[rel] or \
+                                    new_merged[position] != new_bytes[rel]:
+                                raise PatchFormat(
+                                    'RCF1 overlapping fragments disagree on a byte')
+                        else:
+                            covered[position] = 1
+                            old_merged[position] = old_bytes[rel]
+                            new_merged[position] = new_bytes[rel]
+                    cursor = group_next[cursor]
+                merged_groups[key] = (old_merged, new_merged, covered)
+
+            # ---- Phase 2b: verify the committed state, then atomically apply
+            conn = self.connect()
+            conn.execute('PRAGMA cache_size=-256')
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                writer = Batch(conn)
+                for page in range(1, max_pages + 1):
+                    head = page_head[page]
+                    if head < 0:
+                        continue
+                    row = conn.execute(
+                        'SELECT body FROM page WHERE id=?', (page,)).fetchone()
+                    if row is None:
+                        raise StaleRecord('correction names a page that does not exist')
+                    model = writer._decode_model(row[0], page)
+                    # Collect the distinct RecordID groups on this page.
+                    page_groups = {}
+                    index = head
+                    while index >= 0:
+                        key = self._correction_key(
+                            (page, slots[index], generations[index]))
+                        page_groups.setdefault(
+                            key, (slots[index], generations[index], []))[2].append(index)
+                        index = page_next[index]
+                    # Verify every group against this one committed snapshot
+                    # before any byte of the page is changed.  A non-merged
+                    # group may still hold several disjoint fragments, each of
+                    # which is checked (and later applied) at its own offset.
+                    for key, (slot, generation, members) in page_groups.items():
+                        if slot >= len(model) or model[slot][0] != generation \
+                                or model[slot][1] is None:
+                            raise StaleRecord(
+                                'correction handle is stale or no longer live')
+                        current = model[slot][1]
+                        merged = merged_groups.get(key)
+                        if merged is not None:
+                            old_merged, _, covered = merged
+                            if len(current) < len(covered):
+                                raise StaleRecord(
+                                    'correction segment extends past the live receipt')
+                            for position, flag in enumerate(covered):
+                                if flag and current[position] != old_merged[position]:
+                                    raise StaleRecord(
+                                        'correction old bytes do not match the live receipt')
+                        else:
+                            for index in members:
+                                start, size = offsets[index], lengths[index]
+                                end = start + size
+                                if len(current) < end:
+                                    raise StaleRecord(
+                                        'correction segment extends past the live receipt')
+                                spool.seek(spool_offsets[index])
+                                if current[start:end] != spool.read(size):
+                                    raise StaleRecord(
+                                        'correction old bytes do not match the live receipt')
+                    # All old bytes on this page match: apply each group once,
+                    # so a byte shared by overlapping fragments is corrected
+                    # exactly once while unspecified bytes stay untouched.
+                    for key, (slot, generation, members) in page_groups.items():
+                        payload = bytearray(model[slot][1])
+                        merged = merged_groups.get(key)
+                        if merged is not None:
+                            _, new_merged, covered = merged
+                            for position, flag in enumerate(covered):
+                                if flag:
+                                    payload[position] = new_merged[position]
+                        else:
+                            for index in members:
+                                start, size = offsets[index], lengths[index]
+                                spool.seek(spool_offsets[index] + size)
+                                payload[start:start + size] = spool.read(size)
+                        model[slot][1] = bytes(payload)
+                    writer._commit_model({page: model})
+                # Retention harvest/quota and epoch history share this commit;
+                # a rejected commit leaves the whole correction unapplied.
+                writer._record_snapshot_versions()
+                writer._prepare_hold_commit()
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+        finally:
+            spool.close()
         return None
 
     @contextmanager
